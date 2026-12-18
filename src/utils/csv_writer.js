@@ -19,14 +19,28 @@ class CSVWriter {
     }
   }
 
-  generateFilename(instrument, timeframe, dateRange) {
+  /**
+   * Build the output filename.
+   *
+   * The trailing source tag marks what kind of data the file holds, so a CFD
+   * series is never mistaken for exchange data with real volume:
+   *   _cfd  Dukascopy CFD series (timestamp,open,high,low,close,volume)
+   *   _cex  centralised crypto exchange data via CCXT
+   *   _eobi exchange order-book data (Databento) - written elsewhere
+   *
+   * The tag is appended at the END on purpose: downstream code extracts the
+   * symbol with filename.split('_')[0] (and [1] for crypto pairs), so a
+   * trailing segment leaves that parsing untouched.
+   */
+  generateFilename(instrument, timeframe, dateRange, sourceTag = null) {
     const fromDate = dateRange.from.toISOString().split('T')[0];
     const toDate = dateRange.to.toISOString().split('T')[0];
-    return `${instrument}_${timeframe}_${fromDate}_to_${toDate}.csv`;
+    const tag = sourceTag ? `_${sourceTag}` : '';
+    return `${instrument}_${timeframe}_${fromDate}_to_${toDate}${tag}.csv`;
   }
 
   async writeTradFiData(data, instrument, timeframe, dateRange) {
-    const filename = this.generateFilename(instrument, timeframe, dateRange);
+    const filename = this.generateFilename(instrument, timeframe, dateRange, 'cfd');
     const filePath = path.join(this.baseDataPath, filename);
     
     // Ensure directory exists
@@ -45,8 +59,8 @@ class CSVWriter {
       ]
     });
 
-    // Transform data to match CSV format with proper timestamp handling
-    const csvData = data.map(record => {
+    // Transform + write in chunks so we never hold a second full copy of millions of rows
+    const toCsvRecord = record => {
       let timestamp, open, high, low, close, volume;
       
       // Handle both object format and array format from dukascopy-node
@@ -103,17 +117,17 @@ class CSVWriter {
         close: close || 0,
         volume: volume || 0
       };
-    }).filter(record => record !== null); // Remove any null records
+    };
 
-    await csvWriter.writeRecords(csvData);
+    await this.writeInChunks(csvWriter, data, toCsvRecord);
     return filePath;
   }
 
   async writeCryptoData(data, symbol, timeframe, dateRange) {
     // Normalize symbol for filename: ETH/USDT -> ETH_USDT
-    // Database expects format: BTC_USDT_m1_2025-08-20_to_2025-08-22.csv
+    // Database expects format: BTC_USDT_m1_2025-08-20_to_2025-08-22_cex.csv
     const normalizedSymbol = symbol.replace('/', '_');
-    const filename = this.generateFilename(normalizedSymbol, timeframe, dateRange);
+    const filename = this.generateFilename(normalizedSymbol, timeframe, dateRange, 'cex');
     const filePath = path.join(this.baseDataPath, filename);
 
     // Ensure directory exists
@@ -133,8 +147,7 @@ class CSVWriter {
     });
 
     // Transform CCXT candle format [timestamp, open, high, low, close, volume] to CSV format
-    const csvData = data
-      .filter(record => {
+    const isValidRecord = record => {
         // Handle both CCXT array format and object format
         const timestamp = Array.isArray(record) ? record[0] : record.timestamp;
 
@@ -149,8 +162,10 @@ class CSVWriter {
           return false;
         }
         return true;
-      })
-      .map(record => {
+    };
+
+    const toCsvRecord = record => {
+        if (!isValidRecord(record)) return null;
         // Handle both CCXT array format [timestamp, open, high, low, close, volume] and object format
         if (Array.isArray(record)) {
           return {
@@ -171,10 +186,30 @@ class CSVWriter {
             volume: record.volume || 0
           };
         }
-      });
+    };
 
-    await csvWriter.writeRecords(csvData);
+    await this.writeInChunks(csvWriter, data, toCsvRecord);
     return filePath;
+  }
+
+  /**
+   * Map + write records in fixed-size chunks (csv-writer appends on each call after the first).
+   * Keeps peak memory low for multi-million-row datasets.
+   */
+  async writeInChunks(csvWriter, data, mapFn, chunkSize = 100000) {
+    if (data.length === 0) {
+      await csvWriter.writeRecords([]);
+      return;
+    }
+    for (let i = 0; i < data.length; i += chunkSize) {
+      const chunk = [];
+      const end = Math.min(i + chunkSize, data.length);
+      for (let j = i; j < end; j++) {
+        const rec = mapFn(data[j]);
+        if (rec !== null) chunk.push(rec);
+      }
+      await csvWriter.writeRecords(chunk);
+    }
   }
 
   async appendData(filePath, newData) {
