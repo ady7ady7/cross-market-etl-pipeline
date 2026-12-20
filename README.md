@@ -189,3 +189,31 @@ When adding new timeframes:
 
 ---
 *Last updated: September 2025 - Multi-timeframe support added*
+
+## Data file naming
+
+Market data files carry a source tag at the end of the name:
+
+| Tag | Source | Column schema |
+|---|---|---|
+| `_eobi` | Databento (exchange order book) | `candle_open, candle_close, open, high, low, close, bid_volume, ask_volume, vwap_rth, vwap_full` |
+| `_cfd` | Dukascopy (CFD series) | `timestamp, open, high, low, close, volume` |
+| `_cex` | CCXT (crypto exchanges) | `timestamp, open, high, low, close, volume` |
+
+Why: the same instrument can exist in two versions sharing a base name while
+holding completely different numbers. A real case from these repos — `NQ_M5_OHLC`
+existed as a Dukascopy series (2015–2026) **and** as an EOBI set (2025–2026).
+Without a tag it is easy to swap a backtest's input data and not notice: nothing
+raises, the results are just different.
+
+The tag goes at the **end** on purpose. Downstream code extracts the symbol with
+`split('_')[0]` (and `[1]` for crypto pairs), so a trailing segment leaves that
+parsing untouched.
+
+Generated files are tagged automatically:
+- `cross-market-etl-pipeline` — `csv_writer.generateFilename(..., sourceTag)`
+- `q_trading_backtester/data_download.py` — writes `nq_trades_data_eobi.dbn.zst`
+  straight into the shared store
+
+Untagged names still resolve: the mappings in `data_paths.py` and
+`shared/config.py` accept both forms.
